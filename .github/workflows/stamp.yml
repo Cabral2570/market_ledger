@@ -1,0 +1,107 @@
+name: stamp
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'memos/**'
+      - 'theses/**'
+      - 'proofs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ots
+  cancel-in-progress: false
+
+jobs:
+  stamp:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ots
+        run: pip install -q opentimestamps-client
+
+      - name: Verify integrity
+        run: |
+          set -euo pipefail
+          mkdir -p memos theses proofs
+
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in */.gitkeep) continue ;; esac
+            if [ ! -f "$f" ]; then
+              echo "error: deleted file: $f" >&2
+              exit 1
+            fi
+          done < <(git log --diff-filter=A --pretty=format: --name-only -- memos theses proofs | sort -u)
+
+          for ots_file in proofs/*.ots; do
+            [ -e "$ots_file" ] || continue
+            manifest="${ots_file%.ots}"
+            if [ ! -f "$manifest" ]; then
+              echo "error: missing manifest $manifest" >&2
+              exit 1
+            fi
+            expected=$(ots info "$ots_file" | awk '/^File sha256 hash:/ {print $4}')
+            actual=$(sha256sum "$manifest" | awk '{print $1}')
+            if [ "$expected" != "$actual" ]; then
+              echo "error: hash mismatch for $manifest" >&2
+              exit 1
+            fi
+          done
+
+      - name: Stamp snapshot
+        run: |
+          set -euo pipefail
+          if [ "$(git log -1 --format='%an' HEAD)" = "github-actions[bot]" ]; then
+            echo "HEAD is a bot commit; skipping."
+            exit 0
+          fi
+
+          mapfile -d '' files < <(find memos theses -type f ! -name '.*' -print0 | sort -z)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No entries in memos/ or theses/; skipping."
+            exit 0
+          fi
+
+          commit=$(git rev-parse HEAD)
+          short=$(git rev-parse --short=7 HEAD)
+          parent=$(git rev-parse HEAD~1 2>/dev/null || echo "root")
+          ts_iso=$(TZ=UTC0 git show -s --date=format-local:'%Y-%m-%dT%H:%M:%SZ' --format='%cd' HEAD)
+          ts_slug=$(TZ=UTC0 git show -s --date=format-local:'%Y-%m-%dT%H%M%SZ' --format='%cd' HEAD)
+          manifest="proofs/${ts_slug}_${short}.sha256"
+
+          if [ -f "${manifest}.ots" ]; then
+            echo "Commit $short already stamped."
+            exit 0
+          fi
+
+          {
+            echo "# commit: $commit"
+            echo "# parent: $parent"
+            echo "# date:   $ts_iso"
+            echo ""
+            sha256sum "${files[@]}"
+          } > "$manifest"
+
+          ots stamp "$manifest"
+          rm -f "${manifest}.ots.bak"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -f --ignore-unmatch proofs/.gitkeep >/dev/null 2>&1 || true
+          git add "$manifest" "${manifest}.ots"
+          git commit -m "ots: stamp ${short}"
+          git pull --rebase origin main
+          git push origin main
